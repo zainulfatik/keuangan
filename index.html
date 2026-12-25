@@ -169,6 +169,57 @@
   <script type="text/babel">
     const { useState, useEffect, useMemo, useRef } = React;
 
+    // Peta migrasi nama dompet lama -> nama baru (pencocokan tidak peka huruf besar/kecil)
+    // Memastikan data lama dari localStorage maupun Google Sheets tetap terakumulasi ke dompet baru
+    const WALLET_MIGRATION_MAP = {
+      'jok': 'Bank Jatim',
+      'lemari': 'Krom Bank'
+    };
+
+    /**
+     * Menormalisasi satu nama dompet dari nama lama ke nama baru.
+     * @param {string} name - Nama dompet mentah.
+     * @returns {string} Nama dompet yang sudah disesuaikan.
+     */
+    const normalizeSingleWallet = (name) => {
+      if (typeof name !== 'string') return '';
+      const trimmed = name.trim();
+      const lower = trimmed.toLowerCase();
+      return WALLET_MIGRATION_MAP[lower] || trimmed;
+    };
+
+    /**
+     * Memigrasi field `wallet` pada objek transaksi (termasuk format Transfer "Asal ➔ Tujuan").
+     * Menyimpan `originalWallet` apabila terjadi perubahan nama agar perintah hapus ke
+     * Google Sheets tetap dapat mencocokkan baris lama jika belum diubah di spreadsheet.
+     * @param {object} tx - Objek transaksi.
+     * @returns {object} Objek transaksi hasil normalisasi.
+     */
+    const normalizeTransactionWallet = (tx) => {
+      if (!tx || typeof tx !== 'object') return tx;
+      const rawWallet = typeof tx.wallet === 'string' ? tx.wallet : '';
+      let normalizedWallet = rawWallet;
+
+      if (rawWallet.includes('➔')) {
+        normalizedWallet = rawWallet
+          .split('➔')
+          .map((part) => normalizeSingleWallet(part))
+          .join(' ➔ ');
+      } else if (rawWallet) {
+        normalizedWallet = normalizeSingleWallet(rawWallet);
+      }
+
+      if (normalizedWallet !== rawWallet) {
+        return {
+          ...tx,
+          wallet: normalizedWallet,
+          originalWallet: tx.originalWallet || rawWallet
+        };
+      }
+
+      return tx;
+    };
+
     // Advanced Ninja Web Audio Synthesizer (Realistic Sound Effects)
     const playNinjaSound = (type) => {
       try {
@@ -324,33 +375,54 @@
           });
         }
       } catch (e) {
-        // Audio fallback
+        // Audio fallback jika browser membatasi AudioContext
       }
     };
 
     function App() {
-      const [scriptUrl, setScriptUrl] = useState(() => localStorage.getItem('dompetku_script_url') || '');
+      // Ambil URL Apps Script secara aman dari localStorage
+      const [scriptUrl, setScriptUrl] = useState(() => {
+        try {
+          return localStorage.getItem('dompetku_script_url') || '';
+        } catch (err) {
+          console.error('Gagal membaca URL script lokal:', err);
+          return '';
+        }
+      });
+
       const [showSettings, setShowSettings] = useState(false);
       const [hideBalance, setHideBalance] = useState(true);
       const [isLoading, setIsLoading] = useState(false);
       const [deletingId, setDeletingId] = useState(null);
+      const [confirmDeleteTx, setConfirmDeleteTx] = useState(null);
       const [toast, setToast] = useState(null);
       const [isSlashing, setIsSlashing] = useState(false);
 
-      // Default Wallets (Kantung Ninja)
-      const defaultWallets = ["Tas", "Seabank", "Jok", "Lemari", "BNI", "BRI"];
+      // Daftar Dompet Default (Kantung Ninja) — "Jok" -> "Bank Jatim", "Lemari" -> "Krom Bank"
+      const defaultWallets = ["Tas", "Seabank", "Bank Jatim", "Krom Bank", "BNI", "BRI"];
 
-      // Default Transactions
+      // Inisialisasi Transaksi dengan migrasi otomatis nama dompet lama & error handling
       const [transactions, setTransactions] = useState(() => {
-        const saved = localStorage.getItem('dompetku_txs');
-        return saved ? JSON.parse(saved) : [
+        try {
+          const saved = localStorage.getItem('dompetku_txs');
+          if (saved) {
+            const parsed = JSON.parse(saved);
+            if (Array.isArray(parsed)) {
+              return parsed.map(normalizeTransactionWallet);
+            }
+          }
+        } catch (err) {
+          console.error('Gagal memproses riwayat transaksi dari localStorage:', err);
+        }
+
+        return [
           { id: 'tx_local_1', date: '2026-09-12', type: 'Pemasukan', wallet: 'Tas', category: 'Gaji / Pendapatan', amount: 1000000, notes: 'Modal Perbendaharaan Ninja' },
           { id: 'tx_local_2', date: '2026-09-12', type: 'Pengeluaran', wallet: 'Tas', category: 'Makanan & Minuman', amount: 50000, notes: 'Ransum Misi (Miso & Rice)' },
           { id: 'tx_local_3', date: '2026-09-15', type: 'Transfer', wallet: 'Tas ➔ Seabank', category: 'Transfer Saldo', amount: 250000, notes: 'Setor Kas Rahasia' }
         ];
       });
 
-      // Filter States (Month filter diubah agar mempengaruhi riwayat bulanan juga)
+      // Filter States (Month filter mempengaruhi ringkasan bulanan & tabel transaksi)
       const [filterWallet, setFilterWallet] = useState('Semua');
       const [filterType, setFilterType] = useState('Semua');
       const [filterMonth, setFilterMonth] = useState(() => {
@@ -358,7 +430,7 @@
         const y = now.getFullYear();
         const m = String(now.getMonth() + 1).padStart(2, '0');
         return `${y}-${m}`;
-      }); // Default langsung ke bulan saat ini
+      });
       const [searchQuery, setSearchQuery] = useState('');
 
       // Form Modal State
@@ -377,12 +449,22 @@
       const chartRef = useRef(null);
       const chartInstance = useRef(null);
 
+      // Simpan perubahan transaksi ke localStorage dengan aman
       useEffect(() => {
-        localStorage.setItem('dompetku_txs', JSON.stringify(transactions));
+        try {
+          localStorage.setItem('dompetku_txs', JSON.stringify(transactions));
+        } catch (err) {
+          console.error('Gagal menyimpan transaksi ke localStorage:', err);
+        }
       }, [transactions]);
 
+      // Simpan URL Google Apps Script ke localStorage dengan aman
       useEffect(() => {
-        localStorage.setItem('dompetku_script_url', scriptUrl);
+        try {
+          localStorage.setItem('dompetku_script_url', scriptUrl);
+        } catch (err) {
+          console.error('Gagal menyimpan URL script ke localStorage:', err);
+        }
       }, [scriptUrl]);
 
       const triggerKatanaSlashAnim = () => {
@@ -395,6 +477,7 @@
         setTimeout(() => setToast(null), 4000);
       };
 
+      // Sinkronisasi data dari Google Sheets sekaligus menormalisasi nama dompet lama
       const syncFromSheets = async () => {
         playNinjaSound('koto');
         if (!scriptUrl) {
@@ -408,7 +491,8 @@
           const res = await fetch(scriptUrl);
           const data = await res.json();
           if (data.status === 'success' && Array.isArray(data.transactions)) {
-            setTransactions(data.transactions);
+            const migratedTxs = data.transactions.map(normalizeTransactionWallet);
+            setTransactions(migratedTxs);
             showNotification('⚡ Gulungan Perbendaharaan berhasil disinkronkan!', 'success');
             playNinjaSound('coin');
           } else {
@@ -421,13 +505,17 @@
         }
       };
 
-      const handleDeleteTransaction = async (tx) => {
+      // Membuka modal konfirmasi kustom sebelum menghapus catatan (pengganti confirm() bawaan browser)
+      const requestDeleteTransaction = (tx) => {
         playNinjaSound('slash');
         triggerKatanaSlashAnim();
-        
-        if (!confirm(`Apakah Anda yakin ingin menumpas catatan "${tx.notes || tx.category}" (Rp ${Number(tx.amount).toLocaleString('id-ID')})?`)) {
-          return;
-        }
+        setConfirmDeleteTx(tx);
+      };
+
+      // Eksekusi penghapusan catatan secara lokal & sinkron ke Google Sheets
+      const executeDeleteTransaction = async (tx) => {
+        if (!tx) return;
+        setConfirmDeleteTx(null);
 
         const previousTxs = [...transactions];
         setTransactions(prev => prev.filter(t => t.id !== tx.id));
@@ -440,6 +528,9 @@
           return;
         }
 
+        // Gunakan originalWallet jika tersedia agar baris lama di Sheets tetap cocok saat dihapus
+        const walletForSheet = tx.originalWallet || tx.wallet;
+
         try {
           showNotification('🗡️ Menumpas catatan di Google Sheets...', 'info');
           
@@ -448,7 +539,7 @@
             id: tx.id,
             date: tx.date,
             type: tx.type,
-            wallet: tx.wallet,
+            wallet: walletForSheet,
             category: tx.category,
             amount: tx.amount,
             notes: tx.notes
@@ -477,7 +568,7 @@
               action: 'delete',
               date: tx.date || '',
               type: tx.type || '',
-              wallet: tx.wallet || '',
+              wallet: walletForSheet || '',
               category: tx.category || '',
               amount: tx.amount || 0,
               notes: tx.notes || ''
@@ -501,6 +592,7 @@
         }
       };
 
+      // Menambahkan transaksi baru ke state lokal & Google Sheets
       const handleAddSubmit = async (e) => {
         e.preventDefault();
         playNinjaSound('slash');
@@ -508,6 +600,11 @@
 
         if (!formData.amount || Number(formData.amount) <= 0) {
           showNotification('⚠️ Masukkan nominal emas/rupiah yang valid!', 'warning');
+          return;
+        }
+
+        if (modalType === 'Transfer' && formData.wallet === formData.walletTo) {
+          showNotification('⚠️ Kantung asal dan kantung tujuan tidak boleh sama!', 'warning');
           return;
         }
 
@@ -559,6 +656,7 @@
         }
       };
 
+      // Kalkulasi saldo masing-masing dompet berdasarkan riwayat transaksi
       const walletBalances = useMemo(() => {
         const balances = {};
         defaultWallets.forEach(w => balances[w] = 0);
@@ -571,7 +669,7 @@
           } else if (tx.type === 'Pengeluaran') {
             if (balances[tx.wallet] !== undefined) balances[tx.wallet] -= amt;
             else balances[tx.wallet] = -amt;
-          } else if (tx.type === 'Transfer' && tx.wallet.includes('➔')) {
+          } else if (tx.type === 'Transfer' && typeof tx.wallet === 'string' && tx.wallet.includes('➔')) {
             const [fromW, toW] = tx.wallet.split('➔').map(s => s.trim());
             if (balances[fromW] !== undefined) balances[fromW] -= amt;
             if (balances[toW] !== undefined) balances[toW] += amt;
@@ -580,6 +678,7 @@
         return balances;
       }, [transactions]);
 
+      // Kalkulasi ringkasan total perbendaharaan, pemasukan, dan pengeluaran
       const totalMetrics = useMemo(() => {
         let totalInc = 0;
         let totalExp = 0;
@@ -644,14 +743,15 @@
       // Filter tabel transaksi 
       const filteredTransactions = useMemo(() => {
         const list = transactions.filter(tx => {
-          const matchWallet = filterWallet === 'Semua' || tx.wallet.includes(filterWallet);
+          const walletText = typeof tx.wallet === 'string' ? tx.wallet : '';
+          const matchWallet = filterWallet === 'Semua' || walletText.includes(filterWallet);
           const matchType = filterType === 'Semua' || tx.type === filterType;
           const matchMonth = filterMonth === 'Semua' || (tx.date && String(tx.date).startsWith(filterMonth));
           const query = searchQuery.toLowerCase();
           const matchSearch = !query || 
             (tx.notes && tx.notes.toLowerCase().includes(query)) ||
             (tx.category && tx.category.toLowerCase().includes(query)) ||
-            (tx.wallet && tx.wallet.toLowerCase().includes(query));
+            walletText.toLowerCase().includes(query);
 
           return matchWallet && matchType && matchMonth && matchSearch;
         });
@@ -661,18 +761,17 @@
           const dateA = a.date || '';
           const dateB = b.date || '';
           if (dateA !== dateB) {
-            return dateB.localeCompare(dateA); // Tanggal terbaru di posisi paling atas
+            return dateB.localeCompare(dateA);
           }
           return String(b.id || '').localeCompare(String(a.id || ''));
         });
       }, [transactions, filterWallet, filterType, filterMonth, searchQuery]);
 
-      // Update Chart berdasarkan transaksi yang difilter (opsional: jika ingin chart ikut terfilter bulan)
+      // Update grafik donat kategori pengeluaran berdasarkan transaksi yang difilter
       useEffect(() => {
         if (!chartRef.current) return;
 
         const categoryTotals = {};
-        // Gunakan filteredTransactions agar chart juga menyesuaikan bulan yang dipilih
         filteredTransactions.forEach(tx => {
           if (tx.type === 'Pengeluaran') {
             const cat = tx.category || 'Lainnya';
@@ -736,7 +835,7 @@
               toast.type === 'warning' ? 'bg-amber-950/90 border-amber-600 text-amber-200' :
               toast.type === 'success' ? 'bg-emerald-950/90 border-emerald-600 text-emerald-200' : 'bg-slate-900 border-slate-700'
             }`}>
-              <i className="fa-solid fa-shuriken text-amber-500 animate-spin"></i>
+              <i className="fa-solid fa-star text-amber-500 animate-spin"></i>
               <span className="text-sm">{toast.msg}</span>
             </div>
           )}
@@ -890,10 +989,10 @@
                       <span className="text-[10px] uppercase tracking-wider text-slate-500 font-mono">Dompet</span>
                       <i className={`fa-solid fa-kaaba ${filterWallet === w ? 'text-red-400' : 'text-amber-600/60'} group-hover:text-amber-400 transition`}></i>
                     </div>
-                    <div className="mt-3">
-                      <div className="text-xs font-bold text-amber-400 tracking-wide font-cinzel flex items-center gap-1">
-                        <span>{w}</span>
-                        {filterWallet === w && <i className="fa-solid fa-check text-[10px] text-red-500"></i>}
+                    <div className="mt-3 min-w-0">
+                      <div className="text-xs font-bold text-amber-400 tracking-wide font-cinzel flex items-center gap-1" title={w}>
+                        <span className="truncate">{w}</span>
+                        {filterWallet === w && <i className="fa-solid fa-check text-[10px] text-red-500 shrink-0"></i>}
                       </div>
                       <div className="text-base font-extrabold text-white truncate font-mono mt-1">
                         {hideBalance ? 'Rp •••••' : `Rp ${bal.toLocaleString('id-ID')}`}
@@ -951,7 +1050,7 @@
                 <span className="text-[11px] text-slate-500 mt-1 block">Akumulasi perlengkapan &amp; ransum</span>
               </div>
               <div className="w-11 h-11 bg-red-950/40 text-red-400 rounded-xl flex items-center justify-center text-xl border border-red-600/30 group-hover:rotate-12 transition-transform">
-                <i className="fa-solid fa-ninja"></i>
+                <i className="fa-solid fa-user-ninja"></i>
               </div>
             </div>
           </div>
@@ -1000,7 +1099,6 @@
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                 {filteredMonthlyMetrics.map(m => (
                   <div key={m.ym} className="bg-slate-950/60 rounded-xl p-4 border border-slate-800/80 hover:border-slate-700 transition relative overflow-hidden">
-                    {/* Aksen visual saat hanya 1 bulan yg dipilih */}
                     {filterMonth !== 'Semua' && (
                        <div className="absolute top-0 right-0 w-16 h-16 bg-red-900/10 rounded-bl-full border-b border-l border-red-900/20"></div>
                     )}
@@ -1077,7 +1175,7 @@
                 </div>
               </div>
 
-              {/* Filter Controls (Sisa filter tambahan, filter bulan sudah dipindah ke atas) */}
+              {/* Filter Controls */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-4">
                 <select 
                   value={filterWallet} 
@@ -1145,7 +1243,7 @@
                               {tx.type}
                             </span>
                           </td>
-                          <td className="p-3 font-medium text-slate-300 text-xs font-cinzel">{tx.wallet}</td>
+                          <td className="p-3 font-medium text-slate-300 text-xs font-cinzel whitespace-nowrap">{tx.wallet}</td>
                           <td className="p-3">
                             <div className="font-medium text-slate-200 text-xs">{tx.category || '-'}</div>
                             {tx.notes && <div className="text-[11px] text-slate-500 font-jp">{tx.notes}</div>}
@@ -1160,7 +1258,7 @@
                           </td>
                           <td className="p-3 text-center">
                             <button 
-                              onClick={() => handleDeleteTransaction(tx)}
+                              onClick={() => requestDeleteTransaction(tx)}
                               disabled={deletingId === tx.id}
                               className="text-slate-600 hover:text-red-500 p-1.5 rounded transition disabled:opacity-30"
                               title="Tumpas Catatan (Hapus dari Google Sheets)"
@@ -1194,11 +1292,70 @@
                   <span>Proteksi Stealth Sync:</span>
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Setiap penghapusan dan perekaman data dikirim secara *real-time* ke Google Sheets tanpa terhalang CORS browser.
+                  Setiap penghapusan dan perekaman data dikirim secara <em>real-time</em> ke Google Sheets tanpa terhalang CORS browser.
                 </p>
               </div>
             </div>
           </div>
+
+          {/* Modal Konfirmasi Hapus Transaksi (Pengganti confirm() bawaan browser) */}
+          {confirmDeleteTx && (
+            <div
+              className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+              onClick={() => setConfirmDeleteTx(null)}
+            >
+              <div
+                className="ninja-card rounded-2xl max-w-sm w-full p-6 border-2 border-red-800 shadow-2xl relative"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center space-x-3 mb-4 pb-3 border-b border-slate-800">
+                  <div className="w-10 h-10 rounded-xl bg-red-950 border border-red-600/60 flex items-center justify-center text-red-400 shrink-0">
+                    <i className="fa-solid fa-skull text-lg"></i>
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold text-white font-cinzel">Tumpas Catatan?</h3>
+                    <p className="text-[11px] text-slate-400">Aksi ini akan menghapus transaksi terpilih</p>
+                  </div>
+                </div>
+
+                <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3.5 mb-5 text-xs space-y-1.5">
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500">Keterangan</span>
+                    <span className="text-slate-200 font-semibold text-right truncate">
+                      {confirmDeleteTx.notes || confirmDeleteTx.category}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500">Kantung</span>
+                    <span className="text-amber-400 font-cinzel">{confirmDeleteTx.wallet}</span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500">Nominal</span>
+                    <span className="text-red-400 font-mono font-bold">
+                      Rp {Number(confirmDeleteTx.amount).toLocaleString('id-ID')}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex justify-end space-x-2">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteTx(null)}
+                    className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-400 hover:bg-slate-900 border border-transparent hover:border-slate-700 transition"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => executeDeleteTransaction(confirmDeleteTx)}
+                    className="blade-btn px-5 py-2 bg-gradient-to-r from-red-800 to-red-950 hover:from-red-700 hover:to-red-900 border border-red-600 text-white rounded-xl text-xs font-bold uppercase tracking-wider shadow-lg"
+                  >
+                    Ya, Tumpas
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Modal Add Transaction (Ninja Scroll Theme) */}
           {showAddModal && (
